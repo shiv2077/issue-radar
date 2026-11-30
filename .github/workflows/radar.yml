@@ -1,0 +1,39 @@
+name: issue-radar
+
+on:
+  schedule:
+    # Every 15 minutes, off the hour (runs at :00 are often delayed).
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      # Remember which issues were already checked, so each one is sent only once.
+      - uses: actions/cache/restore@v4
+        with:
+          path: seen.json
+          key: seen-${{ github.run_id }}
+          restore-keys: seen-
+
+      - run: python radar.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          RADAR_REPOS: vllm-project/vllm,sgl-project/sglang,vllm-project/vllm-omni,vllm-project/router,vllm-project/semantic-router
+          RADAR_LOOKBACK_MIN: "90"
+          GEMINI_MODEL: "gemini-3.6-flash"
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: seen.json
+          key: seen-${{ github.run_id }}
