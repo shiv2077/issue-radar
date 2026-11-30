@@ -30,7 +30,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           RADAR_REPOS: vllm-project/vllm,sgl-project/sglang,vllm-project/vllm-omni,vllm-project/router,vllm-project/semantic-router
           RADAR_LOOKBACK_MIN: "90"
-          GEMINI_MODEL: "gemini-3.6-flash"
+          GEMINI_MODEL: "gemini-3.6-flash,gemini-3.5-flash,gemini-2.5-flash"
 
       - uses: actions/cache/save@v4
         if: always()

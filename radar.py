@@ -6,7 +6,7 @@ Environment variables:
   GITHUB_TOKEN    token for the GitHub API (Actions provides one)
   NTFY_TOPIC      ntfy.sh topic to push to (leave empty to only print)
   GEMINI_API_KEY  optional Google AI Studio key; if set, Gemini triages each hit
-  GEMINI_MODEL    Gemini model name (default below; change it if Google renames it)
+  GEMINI_MODEL    comma-separated Gemini models, tried in order until one answers
   RADAR_REPOS     comma-separated repos to watch
   RADAR_LOOKBACK_MIN  how far back each run looks, in minutes
 """
@@ -14,6 +14,7 @@ Environment variables:
 import json
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -24,7 +25,7 @@ SEEN_FILE = os.environ.get("RADAR_SEEN_FILE", "seen.json")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODELS = [m.strip() for m in os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").split(",") if m.strip()]
 
 # Titles that name hardware or setups a laptop with a 6 GB GPU can't test.
 SKIP_TITLE = re.compile(
@@ -73,7 +74,12 @@ def gh(path, params=None):
     try:
         return http_json(url, headers=headers)
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"GitHub {e.code} on {path}: {e.read()[:300]!r}") from None
+        msg = f"GitHub {e.code} on {path}: {e.read()[:300]!r}"
+        raise (RateLimited if e.code in (403, 429) else RuntimeError)(msg) from None
+
+
+class RateLimited(Exception):
+    pass
 
 
 def is_bug(item):
@@ -83,11 +89,14 @@ def is_bug(item):
 
 
 def claimed(repo, item):
-    """Return (claimed, comment bodies). On an API error, assume not claimed."""
+    """Return (claimed, comment bodies). On a non-rate-limit API error, assume not claimed."""
     if item.get("comments", 0) == 0:
         return False, []
+    time.sleep(1)  # Go easy on GitHub's secondary rate limit.
     try:
         comments = gh(f"/repos/{repo}/issues/{item['number']}/comments", {"per_page": 50})
+    except RateLimited:
+        raise
     except Exception as e:
         print(f"warning: comments for {repo}#{item['number']} not read: {e}")
         return False, ["(comments could not be read; check claims by hand)"]
@@ -108,14 +117,18 @@ def gemini_triage(item, comments):
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
     }).encode()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    try:
-        out = http_json(url, data=body, headers={
-            "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY})
-        verdict = json.loads(out["candidates"][0]["content"]["parts"][0]["text"])
-        return bool(verdict.get("fit")), str(verdict.get("reason", ""))[:200]
-    except Exception as e:  # Never lose a hit because triage failed.
-        return True, f"triage failed: {type(e).__name__}"
+    err = "no model"
+    for model in GEMINI_MODELS:  # Overloaded (5xx/429), slow or broken -> try the next one.
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            out = http_json(url, data=body, headers={
+                "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY})
+            verdict = json.loads(out["candidates"][0]["content"]["parts"][0]["text"])
+            return bool(verdict.get("fit")), str(verdict.get("reason", ""))[:200]
+        except Exception as e:
+            err = f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
+            print(f"warning: {model} failed on #{item['number']}: {err}")
+    return True, f"triage failed: {err}"  # Never lose a hit because triage failed.
 
 
 def notify(repo, item, reason):
@@ -139,23 +152,27 @@ def main():
     except (OSError, ValueError):
         seen = set()
     since = (datetime.now(timezone.utc) - timedelta(minutes=LOOKBACK_MIN)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    repos = " ".join(f"repo:{r}" for r in REPOS)
+    q = f"{repos} is:issue is:open no:assignee -linked:pr created:>={since}"
     try:
-        for repo in REPOS:
-            q = f"repo:{repo} is:issue is:open no:assignee -linked:pr created:>={since}"
-            items = gh("/search/issues", {"q": q, "sort": "created", "order": "desc", "per_page": 50})["items"]
-            for item in items:
-                key = f"{repo}#{item['number']}"
-                if key in seen:
-                    continue
+        items = gh("/search/issues", {"q": q, "sort": "created", "order": "desc", "per_page": 100})["items"]
+        for item in items:
+            repo = item["repository_url"].split("/repos/", 1)[1]
+            key = f"{repo}#{item['number']}"
+            if key in seen:
+                continue
+            if not is_bug(item) or SKIP_TITLE.search(item["title"]):
                 seen.add(key)
-                if not is_bug(item) or SKIP_TITLE.search(item["title"]):
-                    continue
-                taken, comments = claimed(repo, item)
-                if taken:
-                    continue
-                fit, reason = gemini_triage(item, comments)
-                if fit:
-                    notify(repo, item, reason)
+                continue
+            taken, comments = claimed(repo, item)  # May raise RateLimited; key stays unseen for next run.
+            seen.add(key)
+            if taken:
+                continue
+            fit, reason = gemini_triage(item, comments)
+            if fit:
+                notify(repo, item, reason)
+    except RateLimited as e:
+        print(f"warning: rate limited, stopping early; next run catches up. {e}")
     finally:
         # Save even after an error, so the next run doesn't send the same issues again.
         with open(SEEN_FILE, "w") as f:
