@@ -70,7 +70,10 @@ def gh(path, params=None):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "issue-radar"}
     if TOKEN:
         headers["Authorization"] = f"Bearer {TOKEN}"
-    return http_json(url, headers=headers)
+    try:
+        return http_json(url, headers=headers)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"GitHub {e.code} on {path}: {e.read()[:300]!r}") from None
 
 
 def is_bug(item):
